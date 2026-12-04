@@ -2,18 +2,23 @@
 """md_to_book.py - Convert an Arabic Markdown file into a fancy book PDF.
 
 Usage:
-    python3 md_to_book.py INPUT.md --title "العنوان" --description "وصف الكتاب" [--output book.pdf]
+    python3 md_to_book.py [INPUT.md] [--title "العنوان"] [--description "وصف الكتاب"] [--output book.pdf]
+
+Any missing values (input file, title, description) are requested interactively.
 
 The script renders a book with:
   * a decorative cover page (title + description),
   * an auto-generated table of contents with dotted leaders and page numbers,
   * properly shaped right-to-left Arabic body text (via WeasyPrint/HarfBuzz),
   * fancy styling for headings, nested lists, blockquotes, ``---`` rules and the
-    Obsidian ``> [!quran]`` callouts found in the source notes.
+    Obsidian ``> [!quran]`` / ``> [!info]`` callouts found in the source notes,
+  * embedded Obsidian ``![[image.png]]`` wikilink images (also inside blockquotes
+    and callouts), resolved anywhere in the Obsidian vault.
 """
 
 import argparse
 import html as html_lib
+import os
 import re
 import sys
 from pathlib import Path
@@ -29,34 +34,182 @@ except ImportError:
     sys.exit("Missing dependency: pip install --user weasyprint")
 
 
-QURAN_CALLOUT_RE = re.compile(r"^>\s*\[!quran\]\s*(.*)$", re.IGNORECASE)
+CALLOUT_RE = re.compile(r"^>\s*\[!([a-zA-Z-]+)\]([+-]?)\s*(.*)$")
 HEADING_RE = re.compile(r"<(h[1-6])>(.*?)</\1>", re.S)
+ATX_HEADING_RE = re.compile(r"^[ ]{1,3}(#{1,6})(?:\s|$)")
+WIKILINK_IMAGE_RE = re.compile(r"!\[\[([^\]|]+?)(?:\|([^\]]*))?\]\]")
+IMAGE_SIZE_RE = re.compile(r"(\d+)(?:\s*x\s*(\d+))?", re.IGNORECASE)
+
+DEFAULT_CALLOUT_TITLES = {
+    "info": "معلومة",
+    "note": "ملاحظة",
+    "tip": "إرشاد",
+    "hint": "تلميح",
+    "important": "مهم",
+    "warning": "تحذير",
+    "caution": "احتراز",
+    "attention": "انتباه",
+    "danger": "خطر",
+    "error": "خطأ",
+    "bug": "خلل",
+    "success": "نجاح",
+    "check": "صحيح",
+    "done": "تم",
+    "question": "سؤال",
+    "help": "مساعدة",
+    "faq": "أسئلة شائعة",
+    "quote": "اقتباس",
+    "cite": "اقتباس",
+    "example": "مثال",
+    "abstract": "ملخص",
+    "summary": "ملخص",
+    "tldr": "خلاصة",
+}
+
+VAULT_SKIP_DIRS = {".obsidian", ".git", ".trash", ".stfolder", "node_modules"}
 
 
-def preprocess_callouts(text: str) -> str:
-    """Convert Obsidian ``> [!quran] Title`` callouts into styled HTML blocks
+class ImageResolver:
+    """Resolve Obsidian ``![[image.png]]`` wikilinks to real files.
+
+    Obsidian stores attachments anywhere in the vault, so a wikilink is looked
+    up next to the note first, then anywhere under the vault root (the closest
+    ancestor directory containing ``.obsidian``)."""
+
+    def __init__(self, md_path: Path):
+        self.md_path = md_path
+        self.cache = {}
+        self.vault = None
+        for parent in md_path.parents:
+            if (parent / ".obsidian").is_dir():
+                self.vault = parent
+                break
+
+    def find(self, name: str):
+        if name in self.cache:
+            return self.cache[name]
+        found = None
+        candidate = self.md_path.parent / name
+        if candidate.is_file():
+            found = candidate.resolve()
+        if found is None and self.vault is not None:
+            wanted = Path(name).name if ("/" in name or "\\" in name) else None
+            for root, dirs, files in os.walk(self.vault):
+                dirs[:] = [d for d in dirs if d not in VAULT_SKIP_DIRS]
+                if name in files:
+                    found = (Path(root) / name).resolve()
+                    break
+                if wanted is not None and wanted in files:
+                    found = (Path(root) / wanted).resolve()
+                    break
+        self.cache[name] = found
+        return found
+
+    def img_html(self, match) -> str:
+        name = match.group(1).strip()
+        extra = (match.group(2) or "").strip()
+        alt, style = "", ""
+        if extra:
+            size = IMAGE_SIZE_RE.fullmatch(extra)
+            if size:
+                style = f"width:{size.group(1)}px"
+                if size.group(2):
+                    style += f";height:{size.group(2)}px"
+                alt = Path(name).stem
+            else:
+                alt = extra
+        path = self.find(name)
+        if path is None:
+            return (
+                '<span class="missing-image">الصورة غير موجودة: '
+                f"{html_lib.escape(name)}</span>"
+            )
+        attrs = f' src="{html_lib.escape(path.as_uri())}" alt="{html_lib.escape(alt)}"'
+        if style:
+            attrs += f' style="{style}"'
+        return f"<img{attrs}/>"
+
+    def render_inline(self, text: str) -> str:
+        """HTML-escape plain text while turning wikilink images into ``<img>``."""
+        out = []
+        pos = 0
+        for m in WIKILINK_IMAGE_RE.finditer(text):
+            out.append(html_lib.escape(text[pos : m.start()]))
+            out.append(self.img_html(m))
+            pos = m.end()
+        out.append(html_lib.escape(text[pos:]))
+        return "".join(out)
+
+    def resolve_document(self, text: str) -> str:
+        """Replace wikilink images everywhere (incl. inside blockquotes)."""
+        return WIKILINK_IMAGE_RE.sub(self.img_html, text)
+
+
+def normalize_headings(text: str) -> str:
+    """Strip up to 3 leading spaces from ATX headings and force blank lines
+    around them. Obsidian notes often indent headings and omit blank lines,
+    which makes Python-Markdown swallow them into a literal paragraph."""
+    lines = text.split("\n")
+    out = []
+    for i, line in enumerate(lines):
+        if ATX_HEADING_RE.match(line):
+            if out and out[-1].strip():
+                out.append("")
+            out.append(line.lstrip())
+            nxt = lines[i + 1] if i + 1 < len(lines) else ""
+            if nxt.strip():
+                out.append("")
+        else:
+            out.append(line)
+    return "\n".join(out)
+
+
+def render_callout(ctype: str, header: str, body_lines, resolver: ImageResolver) -> str:
+    """Render an Obsidian callout as a styled HTML block.
+
+    ``[!quran]`` keeps the dedicated gold/cream Quran styling; every other
+    callout type (info, note, warning, ...) becomes a generic colored box.
+    Wikilink images inside the body are resolved to real ``<img>`` tags."""
+    if ctype == "quran":
+        verses = [resolver.render_inline(v) for v in body_lines if v.strip()]
+        return (
+            '<div class="quran-callout">\n'
+            f'  <div class="qc-header">{html_lib.escape(header)}</div>\n'
+            f'  <div class="qc-text">{"<br/>".join(verses)}</div>\n'
+            "</div>\n"
+        )
+    cls = "oc-" + re.sub(r"[^a-z0-9-]", "", ctype)
+    if header:
+        title = header
+    else:
+        title = DEFAULT_CALLOUT_TITLES.get(ctype, "")
+    header_html = (
+        f'\n  <div class="oc-header">{html_lib.escape(title)}</div>' if title else ""
+    )
+    parts = [resolver.render_inline(v) for v in body_lines if v.strip()]
+    body_html = (
+        f'\n  <div class="oc-body">{"<br/>".join(parts)}</div>' if parts else ""
+    )
+    return f'<div class="obsidian-callout {cls}">{header_html}{body_html}\n</div>\n'
+
+
+def preprocess_callouts(text: str, resolver: ImageResolver) -> str:
+    """Convert Obsidian ``> [!type] Title`` callouts into styled HTML blocks
     before the Markdown parser sees them (so regular blockquotes still work)."""
     lines = text.split("\n")
     out = []
     i, n = 0, len(lines)
     while i < n:
-        m = QURAN_CALLOUT_RE.match(lines[i])
+        m = CALLOUT_RE.match(lines[i])
         if m:
-            header = m.group(1).strip()
-            verses = []
+            ctype = m.group(1).lower()
+            header = m.group(3).strip()
+            body = []
             i += 1
             while i < n and lines[i].lstrip().startswith(">"):
-                verse = re.sub(r"^\s*>\s?", "", lines[i])
-                if verse.strip():
-                    verses.append(html_lib.escape(verse))
+                body.append(re.sub(r"^\s*>\s?", "", lines[i]))
                 i += 1
-            verse_html = "<br/>".join(verses)
-            out.append(
-                '<div class="quran-callout">\n'
-                f'  <div class="qc-header">{html_lib.escape(header)}</div>\n'
-                f'  <div class="qc-text">{verse_html}</div>\n'
-                "</div>\n"
-            )
+            out.append(render_callout(ctype, header, body, resolver))
         else:
             out.append(lines[i])
             i += 1
@@ -147,7 +300,7 @@ body {{
   direction: rtl;
   text-align: justify;
   line-height: 1.9;
-  font-size: 10.5pt;
+  font-size: 9.5pt;
   color: #1c1c1c;
   margin: 0;
 }}
@@ -313,6 +466,46 @@ ol ol ol > li::marker {{ color: #a07d35; font-weight: bold; }}
 /* keep a clear gap between Quran callouts and adjacent lists */
 ul + .quran-callout, ol + .quran-callout {{ margin-top: 6mm; }}
 .quran-callout + ul, .quran-callout + ol {{ margin-top: 6mm; }}
+ul + .obsidian-callout, ol + .obsidian-callout {{ margin-top: 6mm; }}
+.obsidian-callout + ul, .obsidian-callout + ol {{ margin-top: 6mm; }}
+
+/* ============================ Images ============================ */
+img {{
+  max-width: 100%; height: auto;
+  display: block; margin: 3mm auto;
+  border-radius: 1mm;
+}}
+blockquote img {{ margin: 2mm auto; }}
+.missing-image {{
+  display: block; text-align: center; direction: rtl;
+  color: #a04040; background: #fbf2f2;
+  border: 1px dashed #c98080; border-radius: 2px;
+  padding: 2mm 3mm; margin: 3mm 0; font-size: 8.5pt;
+}}
+
+/* ============================ Obsidian callouts ============================ */
+.obsidian-callout {{
+  margin: 5mm 0; padding: 3mm 5mm;
+  background: #f5f4ec; color: #333333;
+  border-right: 3px solid #4a7c59; border-radius: 2px;
+  break-inside: avoid;
+}}
+.oc-header {{
+  font-family: "Noto Kufi Arabic", "Amiri", serif;
+  font-size: 10pt; font-weight: bold; color: #2c5a41;
+  margin-bottom: 1.5mm;
+}}
+.oc-body {{ line-height: 1.9; }}
+.oc-info, .oc-note {{ border-right-color: #1d5c8a; }}
+.oc-info .oc-header, .oc-note .oc-header {{ color: #1d5c8a; }}
+.oc-tip, .oc-hint, .oc-important {{ border-right-color: #0e7a5f; }}
+.oc-tip .oc-header, .oc-hint .oc-header, .oc-important .oc-header {{ color: #0e7a5f; }}
+.oc-warning, .oc-caution, .oc-attention {{ background: #faf5e8; border-right-color: #b07d2b; }}
+.oc-warning .oc-header, .oc-caution .oc-header, .oc-attention .oc-header {{ color: #8a6d2f; }}
+.oc-danger, .oc-error, .oc-bug {{ background: #fbf2f2; border-right-color: #a04040; }}
+.oc-danger .oc-header, .oc-error .oc-header, .oc-bug .oc-header {{ color: #a04040; }}
+.oc-success, .oc-check, .oc-done {{ border-right-color: #2e7d32; }}
+.oc-success .oc-header, .oc-check .oc-header, .oc-done .oc-header {{ color: #2e7d32; }}
 
 blockquote {{
   margin: 4mm 0; padding: 2.5mm 5mm;
@@ -353,7 +546,9 @@ hr::after {{
 """
 
 
-def build_html_document(title: str, description: str, toc_html: str, body_html: str) -> str:
+def build_html_document(
+    title: str, description: str, toc_html: str, body_html: str
+) -> str:
     cover = f"""
     <section class="cover">
       <div class="cover-frame">
@@ -389,7 +584,10 @@ def build_html_document(title: str, description: str, toc_html: str, body_html: 
 
 def convert(md_path: Path, title: str, description: str, out_path: Path) -> Path:
     raw = md_path.read_text(encoding="utf-8")
-    raw = preprocess_callouts(raw)
+    raw = normalize_headings(raw)
+    resolver = ImageResolver(md_path)
+    raw = preprocess_callouts(raw, resolver)
+    raw = resolver.resolve_document(raw)
     raw = separate_blockquotes(raw)
     raw = fix_horizontal_rules(raw)
 
@@ -405,7 +603,7 @@ def convert(md_path: Path, title: str, description: str, out_path: Path) -> Path
     toc_html = build_toc(entries)
     document = build_html_document(title, description, toc_html, body_html)
 
-    HTML(string=document).write_pdf(str(out_path))
+    HTML(string=document, base_url=str(md_path.parent)).write_pdf(str(out_path))
     return out_path
 
 
@@ -413,23 +611,38 @@ def main():
     parser = argparse.ArgumentParser(
         description="Convert an Arabic Markdown file into a fancy book PDF.",
     )
-    parser.add_argument("markdown", help="Path to the source .md file")
-    parser.add_argument("--title", required=True, help="Book title (used on the cover)")
+    parser.add_argument("markdown", nargs="?", help="Path to the source .md file")
+    parser.add_argument("--title", help="Book title (used on the cover)")
     parser.add_argument(
-        "--description", required=True, help="Book description (used on the cover)"
+        "--description", help="Book description (used on the cover)"
     )
-    parser.add_argument(
-        "--output", "-o", help="Output PDF path (default: <input>.pdf)"
-    )
+    parser.add_argument("--output", "-o", help="Output PDF path (default: <input>.pdf)")
     args = parser.parse_args()
 
-    md_path = Path(args.markdown)
+    md_path = (
+        Path(args.markdown)
+        if args.markdown
+        else Path(input("Path to source .md file: ").strip())
+    )
     if not md_path.is_file():
         sys.exit(f"File not found: {md_path}")
 
-    out_path = Path(args.output) if args.output else md_path.with_suffix(".pdf")
+    title = args.title or input("Book title: ").strip()
+    description = args.description or input("Book description: ").strip()
+    if not title or not description:
+        sys.exit("Title and description must not be empty.")
 
-    convert(md_path, args.title, args.description, out_path)
+    if args.output:
+        out_path = Path(args.output)
+    else:
+        out_dir = input(
+            f"Output directory (default: {md_path.parent}): "
+        ).strip()
+        out_dir = Path(out_dir) if out_dir else md_path.parent
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_path = out_dir / (md_path.stem + ".pdf")
+
+    convert(md_path, title, description, out_path)
     print(f"Created: {out_path}")
 
 
